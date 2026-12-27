@@ -6,6 +6,7 @@ from json import loads
 import random
 import re
 import base64
+import time
 
 class Track:
     title: str
@@ -50,6 +51,8 @@ keys = {
     "SPOTIFY_CLIENT_SECRET": get_env("SPOTIFY_CLIENT_SECRET"),
     "LASTFM_USERNAME": get_env("LASTFM_USERNAME"),
     "LASTFM_API_KEY": get_env("LASTFM_API_KEY"),
+    "LISTENBRAINZ_USERNAME": get_env("LISTENBRAINZ_USERNAME"),
+    "LISTENBRAINZ_USER_TOKEN": get_env("LISTENBRAINZ_USER_TOKEN"),
 }
 
 def refreshToken(refresh_token):
@@ -209,7 +212,7 @@ def getMostPlayedTrack(spotify_headers: dict, date: datetime, existing_tracks: l
     return track
 
 def getTrackFrequency(spotify_headers: dict, date: datetime, existing_tracks: list[Track] = [], recur: bool = False) -> dict[Track, int]:
-    return getTrackFrequencyLastFM(spotify_headers, date, existing_tracks, recur)
+    return getTrackFrequencyListenBrainz(spotify_headers, date, existing_tracks, recur)
 
 def getTrackFrequencyLastFM(spotify_headers: dict, date: datetime, existing_tracks: list[Track] = [], recur: bool = False) -> dict[Track, int]:
     if date >  datetime.now():
@@ -249,7 +252,7 @@ def getTrackFrequencyLastFM(spotify_headers: dict, date: datetime, existing_trac
                 track = Track(track_name, track_artist, track_id)
                 # print(track)
                 data_track_frequency[track] = data_track_frequency.get(track, 0) + 1
-                # print(data_track_frequency[track_name])
+                # print(data_track_frequency[track_name.lower()])
 
         if int(data_recent_tracks['recenttracks']['@attr']['totalPages']) == 0 or int(data_recent_tracks['recenttracks']['@attr']['totalPages']) == p:
             break
@@ -261,10 +264,112 @@ def getTrackFrequencyLastFM(spotify_headers: dict, date: datetime, existing_trac
         d = 1
         while data_track_frequency == {}:
             # print("Trying", (date - timedelta(days=d)).strftime("%B %-d, %Y"))
-            data_track_frequency = getTrackFrequency(spotify_headers, date - timedelta(days=d), existing_tracks, True)
+            data_track_frequency = getTrackFrequencyLastFM(spotify_headers, date - timedelta(days=d), existing_tracks, True)
             if data_track_frequency == {}:
                 # print("Trying", (date + timedelta(days=d)).strftime("%B %-d, %Y"))
-                data_track_frequency = getTrackFrequency(spotify_headers, date + timedelta(days=d), existing_tracks, True)
+                data_track_frequency = getTrackFrequencyLastFM(spotify_headers, date + timedelta(days=d), existing_tracks, True)
+            d += 1
+
+    return data_track_frequency
+
+def getTrackFrequencyListenBrainz(spotify_headers: dict, date: datetime, existing_tracks: list[Track] = [], recur: bool = False) -> dict[Track, int]:
+    if date > datetime.now():
+        return {}
+
+    data_track_frequency = {}
+    url = f"https://api.listenbrainz.org/1/user/{keys['LISTENBRAINZ_USERNAME']}/listens"
+    headers = {
+        "Authorization": f"Token {keys['LISTENBRAINZ_USER_TOKEN']}"
+    }
+
+    from_ts = int(date.astimezone(timezone.utc).timestamp())
+    to_ts = int((date + timedelta(days=1)).astimezone(timezone.utc).timestamp())
+    current_max_ts = to_ts
+    page_size = 1000
+    max_retries = 5
+
+    while True:
+        params = {
+            "count": page_size,
+            "min_ts": from_ts - 1,
+            "max_ts": current_max_ts,
+        }
+
+        response = None
+        for attempt in range(max_retries):
+            # rate limit check
+            reset_at = getattr(getTrackFrequencyListenBrainz, "_rate_reset_at", 0.0)
+            remaining_wait = reset_at - time.monotonic()
+            if remaining_wait > 0:
+                time.sleep(remaining_wait)
+
+            response = requests.get(url, headers=headers, params=params)
+            # print(response)
+
+            remaining_header = response.headers.get("X-RateLimit-Remaining")
+            reset_in_header = response.headers.get("X-RateLimit-Reset-In")
+            reset_header = response.headers.get("X-RateLimit-Reset")
+
+            wait_seconds = 0.0
+            if reset_in_header is not None:
+                wait_seconds = max(0.0, float(reset_in_header))
+            elif reset_header is not None:
+                wait_seconds = max(0.0, float(reset_header) - time.time())
+
+            if remaining_header is not None and int(remaining_header) <= 0:
+                getTrackFrequencyListenBrainz._rate_reset_at = time.monotonic() + wait_seconds
+            else:
+                getTrackFrequencyListenBrainz._rate_reset_at = 0.0
+
+            if response.status_code == 429:
+                if attempt == max_retries - 1:
+                    response.raise_for_status()
+                time.sleep(wait_seconds if wait_seconds > 0 else 1.0)
+                getTrackFrequencyListenBrainz._rate_reset_at = 0.0
+                continue
+
+            response.raise_for_status()
+            break
+
+        data_recent_tracks = response.json()
+        # print(data_recent_tracks)
+        listens = data_recent_tracks.get("payload", {}).get("listens", [])
+        if not listens:
+            break
+
+        for t in listens:
+            # print(t)
+            listened_at = t.get("listened_at")
+            if listened_at is None or not (from_ts <= listened_at < to_ts):
+                continue
+
+            track_metadata = t.get("track_metadata", {})
+            track_name = track_metadata.get("track_name")
+            # print(track_name)
+            track_artist = track_metadata.get("artist_name", "")
+            if track_name and not (track_name.lower() in existing_tracks):
+                track_id = getSpotifyTrackId(spotify_headers, track_name, track_artist)
+                track = Track(track_name, track_artist, track_id)
+                data_track_frequency[track] = data_track_frequency.get(track, 0) + 1
+                # print(data_track_frequency[track_name.lower()])
+
+        if len(listens) < page_size:
+            break
+
+        oldest_ts = min(t["listened_at"] for t in listens if "listened_at" in t)
+        if oldest_ts <= from_ts or oldest_ts >= current_max_ts:
+            break
+        current_max_ts = oldest_ts
+    # print(data_track_frequency)
+
+    if (not recur) and data_track_frequency == {}:
+        d = 1
+        while data_track_frequency == {}:
+            # print("Trying", (date - timedelta(days=d)).strftime("%B %-d, %Y"))
+            data_track_frequency = getTrackFrequencyListenBrainz(spotify_headers, date - timedelta(days=d), existing_tracks, True)
+            if data_track_frequency == {}:
+                # print("Trying", (date + timedelta(days=d)).strftime("%B %-d, %Y"))
+                data_track_frequency = getTrackFrequencyListenBrainz(spotify_headers, date + timedelta(days=d), existing_tracks, True)
             d += 1
 
     return data_track_frequency
