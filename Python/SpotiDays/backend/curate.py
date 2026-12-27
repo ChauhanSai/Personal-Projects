@@ -108,7 +108,7 @@ def curate(refresh_token: str = None) -> tuple:
     else:
         spotify_headers = accessToken()
 
-    playlist_id, playlist_year, playlist_length, playlist_tracks_url = getPlaylist(spotify_headers)
+    playlist_id, playlist_year, playlist_title, playlist_description, playlist_length, playlist_tracks_url = getPlaylist(spotify_headers)
     data_existing_tracks = getExisingTracks(spotify_headers, playlist_tracks_url)
     # print(data_existing_tracks)
 
@@ -152,6 +152,7 @@ def getPlaylist(spotify_headers: dict) -> tuple:
     else:
         playlist_id = playlist['id']
         playlist_title = playlist['name']
+        playlist_description = playlist['description']
         playlist_year = max([y for y in re.findall(r'\b\d{4}\b', playlist['name']) if 2008 <= int(y) <= datetime.now().year])
         print("Found '" + playlist_title + "'")
 
@@ -160,7 +161,7 @@ def getPlaylist(spotify_headers: dict) -> tuple:
 
         playlist_tracks_url = playlist['tracks']['href']
 
-        return playlist_id, playlist_year, playlist_length, playlist_tracks_url
+        return playlist_id, playlist_year, playlist_title, playlist_description, playlist_length, playlist_tracks_url
 
 def getExisingTracks(spotify_headers: dict, playlist_tracks_url: str) -> list[Track]:
     data_existing_tracks = []
@@ -208,6 +209,9 @@ def getMostPlayedTrack(spotify_headers: dict, date: datetime, existing_tracks: l
     return track
 
 def getTrackFrequency(spotify_headers: dict, date: datetime, existing_tracks: list[Track] = [], recur: bool = False) -> dict[Track, int]:
+    return getTrackFrequencyLastFM(spotify_headers, date, existing_tracks, recur)
+
+def getTrackFrequencyLastFM(spotify_headers: dict, date: datetime, existing_tracks: list[Track] = [], recur: bool = False) -> dict[Track, int]:
     if date >  datetime.now():
         return {}
 
@@ -237,13 +241,15 @@ def getTrackFrequency(spotify_headers: dict, date: datetime, existing_tracks: li
 
         for t in data_recent_tracks['recenttracks']['track']:
             # print(t)
-            # print(t['name'])
-            if not (t['name'].lower() in existing_tracks):
-                track_id = getSpotifyTrackId(spotify_headers, t['name'], t['artist']['#text'])
-                track = Track(t['name'], t['artist']['#text'], track_id)
+            track_name = t['name']
+            # print(track_name)
+            track_artist = t['artist']['#text']
+            if not (track_name.lower() in existing_tracks):
+                track_id = getSpotifyTrackId(spotify_headers, track_name, track_artist)
+                track = Track(track_name, track_artist, track_id)
                 # print(track)
                 data_track_frequency[track] = data_track_frequency.get(track, 0) + 1
-                # print(data_track_frequency[t['name']])
+                # print(data_track_frequency[track_name])
 
         if int(data_recent_tracks['recenttracks']['@attr']['totalPages']) == 0 or int(data_recent_tracks['recenttracks']['@attr']['totalPages']) == p:
             break
